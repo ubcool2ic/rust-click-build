@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -28,6 +28,13 @@ const READER_GRACE: Duration = Duration::from_secs(3);
 /// How long cancel/close waits for build.ps1 to honor a `cancel` stdin line
 /// (and restore any rtk pin it just bumped) before the process tree is killed.
 const CANCEL_GRACE: Duration = Duration::from_secs(12);
+
+/// Output queued for the UI thread before the readers pause, so a child that
+/// prints faster than the UI can draw cannot exhaust memory.
+const MAX_BACKLOG_BYTES: usize = 16 * 1024 * 1024;
+
+/// Rough fixed cost of one queued message on top of its text.
+const MSG_OVERHEAD: usize = 256;
 
 /// Cargo build profile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,7 +133,8 @@ pub fn build_args(req: &BuildRequest, kind: ShellKind) -> Vec<OsString> {
         args.push("-CertThumbprint".into());
         args.push(thumb.clone().into());
     }
-    if let Some(pfx) = req.pfx_path.as_ref() {
+    let non_empty = |p: &&PathBuf| !p.as_os_str().is_empty();
+    if let Some(pfx) = req.pfx_path.as_ref().filter(non_empty) {
         args.push("-PfxPath".into());
         args.push(pfx.clone().into_os_string());
     }
@@ -134,7 +142,7 @@ pub fn build_args(req: &BuildRequest, kind: ShellKind) -> Vec<OsString> {
         args.push("-TimestampUrl".into());
         args.push(url.clone().into());
     }
-    if let Some(cfg) = req.sign_config.as_ref() {
+    if let Some(cfg) = req.sign_config.as_ref().filter(non_empty) {
         args.push("-SignConfig".into());
         args.push(cfg.clone().into_os_string());
     }
@@ -201,9 +209,53 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn post(proxy: &TkProxy, sink: &Sink, msg: RunnerMsg) {
+/// Tracks how much output is queued for the UI thread.
+#[derive(Default)]
+struct Backlog {
+    bytes: AtomicUsize,
+    released: AtomicBool,
+}
+
+impl Backlog {
+    /// Waits until the backlog has room (or was released), then reserves
+    /// space that is given back when the returned ticket is dropped.
+    fn admit(self: &Arc<Self>, len: usize) -> Ticket {
+        while self.bytes.load(Ordering::SeqCst) >= MAX_BACKLOG_BYTES
+            && !self.released.load(Ordering::SeqCst)
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let cost = len + MSG_OVERHEAD;
+        self.bytes.fetch_add(cost, Ordering::SeqCst);
+        Ticket {
+            backlog: Arc::clone(self),
+            cost,
+        }
+    }
+
+    /// Permanently stops pausing readers.
+    fn release(&self) {
+        self.released.store(true, Ordering::SeqCst);
+    }
+}
+
+struct Ticket {
+    backlog: Arc<Backlog>,
+    cost: usize,
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        self.backlog.bytes.fetch_sub(self.cost, Ordering::SeqCst);
+    }
+}
+
+fn post(proxy: &TkProxy, sink: &Sink, msg: RunnerMsg, ticket: Option<Ticket>) {
     let sink = Arc::clone(sink);
-    proxy.post(move |tk| sink(tk, msg));
+    proxy.post(move |tk| {
+        sink(tk, msg);
+        drop(ticket);
+    });
 }
 
 /// Reads `reader` line by line (lossy UTF-8) until EOF or an error.
@@ -282,6 +334,24 @@ fn kill_tree(pid: u32, child: &Arc<Mutex<Child>>, wait: bool) {
     let _ = (pid, wait);
 }
 
+/// Waits until `deadline` for the run to finish, then closes stdin and kills
+/// the process tree. Blocks the calling thread.
+fn stop_by(
+    deadline: Instant,
+    pid: u32,
+    child: &Arc<Mutex<Child>>,
+    stdin: &Mutex<Option<ChildStdin>>,
+    done: &AtomicBool,
+) {
+    while Instant::now() < deadline && !done.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(20));
+    }
+    if !done.load(Ordering::SeqCst) {
+        *lock(stdin) = None;
+        kill_tree(pid, child, true);
+    }
+}
+
 /// A running `build.ps1` child with its IO threads.
 pub struct Runner {
     pid: u32,
@@ -290,6 +360,9 @@ pub struct Runner {
     done: Arc<AtomicBool>,
     /// Set once nothing more may be posted to the UI thread.
     quiet: Arc<AtomicBool>,
+    backlog: Arc<Backlog>,
+    /// When the tree gets killed; set by the first stop request.
+    stop_deadline: Mutex<Option<Instant>>,
     waiter: Option<JoinHandle<()>>,
 }
 
@@ -321,23 +394,28 @@ impl Runner {
         let child = Arc::new(Mutex::new(child));
         let done = Arc::new(AtomicBool::new(false));
         let quiet = Arc::new(AtomicBool::new(false));
+        let backlog = Arc::new(Backlog::default());
 
         let out_thread = stdout.map(|stream| {
             let (p, k, q) = (proxy.clone(), Arc::clone(&sink), Arc::clone(&quiet));
+            let backlog = Arc::clone(&backlog);
             thread::spawn(move || {
                 pump(stream, |line| {
+                    let ticket = backlog.admit(line.len());
                     if !q.load(Ordering::SeqCst) {
-                        post(&p, &k, RunnerMsg::Line(parse_line(&line)));
+                        post(&p, &k, RunnerMsg::Line(parse_line(&line)), Some(ticket));
                     }
                 });
             })
         });
         let err_thread = stderr.map(|stream| {
             let (p, k, q) = (proxy.clone(), Arc::clone(&sink), Arc::clone(&quiet));
+            let backlog = Arc::clone(&backlog);
             thread::spawn(move || {
                 pump(stream, |line| {
+                    let ticket = backlog.admit(line.len());
                     if !q.load(Ordering::SeqCst) {
-                        post(&p, &k, RunnerMsg::Stderr(line));
+                        post(&p, &k, RunnerMsg::Stderr(line), Some(ticket));
                     }
                 });
             })
@@ -346,6 +424,7 @@ impl Runner {
         let child_w = Arc::clone(&child);
         let done_w = Arc::clone(&done);
         let quiet_w = Arc::clone(&quiet);
+        let backlog_w = Arc::clone(&backlog);
         let waiter = thread::spawn(move || {
             // Reap the child first: the readers may never see EOF when a
             // grandchild inherited the pipes and outlives the child.
@@ -357,6 +436,9 @@ impl Runner {
                     Err(_) => break None,
                 }
             };
+            // Only what is left in the pipes remains: deliver it without
+            // pausing so it is not lost to the reader grace period.
+            backlog_w.release();
             let readers: Vec<JoinHandle<()>> =
                 [out_thread, err_thread].into_iter().flatten().collect();
             let deadline = Instant::now() + READER_GRACE;
@@ -372,7 +454,7 @@ impl Runner {
             }
             done_w.store(true, Ordering::SeqCst);
             if !dropped {
-                post(&proxy, &sink, RunnerMsg::Exited(code));
+                post(&proxy, &sink, RunnerMsg::Exited(code), None);
             }
         });
 
@@ -382,6 +464,8 @@ impl Runner {
             stdin: Arc::new(Mutex::new(stdin)),
             done,
             quiet,
+            backlog,
+            stop_deadline: Mutex::new(None),
             waiter: Some(waiter),
         })
     }
@@ -411,15 +495,32 @@ impl Runner {
 
     /// Asks the child to stop. Writes `cancel\n` on stdin so build.ps1 can
     /// restore an in-flight rtk bump, then hard-kills the tree if it has not
-    /// exited after [`CANCEL_GRACE`]. Safe to call repeatedly.
+    /// exited after [`CANCEL_GRACE`]. Returns immediately (the wait runs in
+    /// the background). Safe to call repeatedly.
     pub fn cancel(&self) {
-        self.request_stop(CANCEL_GRACE);
-    }
-
-    fn request_stop(&self, grace: Duration) {
         if self.is_finished() {
             return;
         }
+        let (deadline, first) = self.request_stop();
+        if !first && Instant::now() < deadline {
+            return; // The background kill is already scheduled.
+        }
+        let pid = self.pid;
+        let child = Arc::clone(&self.child);
+        let stdin = Arc::clone(&self.stdin);
+        let done = Arc::clone(&self.done);
+        thread::spawn(move || stop_by(deadline, pid, &child, &stdin, &done));
+    }
+
+    /// Sends `cancel` once. Returns the kill deadline and whether this was
+    /// the first request.
+    fn request_stop(&self) -> (Instant, bool) {
+        let mut slot = lock(&self.stop_deadline);
+        if let Some(deadline) = *slot {
+            return (deadline, false);
+        }
+        let deadline = Instant::now() + CANCEL_GRACE;
+        *slot = Some(deadline);
         {
             let mut guard = lock(&self.stdin);
             if let Some(stdin) = guard.as_mut() {
@@ -428,19 +529,12 @@ impl Runner {
                     .and_then(|()| stdin.flush());
             }
         }
-        let deadline = Instant::now() + grace;
-        while Instant::now() < deadline && !self.is_finished() {
-            thread::sleep(Duration::from_millis(20));
-        }
-        if self.is_finished() {
-            return;
-        }
-        *lock(&self.stdin) = None;
-        kill_tree(self.pid, &self.child, false);
+        (deadline, true)
     }
 
     /// Waits for the bookkeeping thread. Call after [`RunnerMsg::Exited`].
     pub fn join(mut self) {
+        self.backlog.release();
         if let Some(handle) = self.waiter.take() {
             let _ = handle.join();
         }
@@ -451,16 +545,14 @@ impl Drop for Runner {
     fn drop(&mut self) {
         // The owner is gone: nothing may be posted to the UI thread any more.
         self.quiet.store(true, Ordering::SeqCst);
+        self.backlog.release();
         if self.is_finished() {
             return;
         }
-        self.request_stop(CANCEL_GRACE);
-        if !self.is_finished() {
-            *lock(&self.stdin) = None;
-            // Synchronous: the process may exit right after this drop, which
-            // would abandon a background kill before it ran.
-            kill_tree(self.pid, &self.child, true);
-        }
+        let (deadline, _) = self.request_stop();
+        // Synchronous: the process may exit right after this drop, which
+        // would abandon a background kill before it ran.
+        stop_by(deadline, self.pid, &self.child, &self.stdin, &self.done);
     }
 }
 
@@ -558,6 +650,33 @@ mod tests {
         assert!(got.contains(&"-SignConfig".into()));
         assert!(got.contains(&"/tmp/rcb.sign.json".into()));
         assert!(!got.iter().any(|a| a.contains("RCB_SIGN_PFX_PASSWORD") || a.contains("pass")));
+    }
+
+    #[test]
+    fn empty_sign_paths_are_not_forwarded() {
+        let mut request = req("/tmp/src");
+        request.pfx_path = Some(PathBuf::new());
+        request.sign_config = Some(PathBuf::new());
+        let got = strs(&build_args(&request, ShellKind::Unix));
+        assert!(!got.contains(&"-PfxPath".to_string()));
+        assert!(!got.contains(&"-SignConfig".to_string()));
+    }
+
+    #[test]
+    fn backlog_pauses_until_drained_or_released() {
+        let backlog = Arc::new(Backlog::default());
+        let full = backlog.admit(MAX_BACKLOG_BYTES);
+        let other = Arc::clone(&backlog);
+        let blocked = thread::spawn(move || drop(other.admit(1)));
+        thread::sleep(Duration::from_millis(50));
+        assert!(!blocked.is_finished());
+        drop(full);
+        blocked.join().expect("reader resumes");
+        assert_eq!(backlog.bytes.load(Ordering::SeqCst), 0);
+
+        let _full = backlog.admit(MAX_BACKLOG_BYTES);
+        backlog.release();
+        let _extra = backlog.admit(1);
     }
 
     #[test]

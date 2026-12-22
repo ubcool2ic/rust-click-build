@@ -20,6 +20,19 @@ fn shown_index(index: u64) -> u64 {
     }
 }
 
+/// Cuts `text` to [`MAX_LOG_LINE_CHARS`] and frees the cut-off memory.
+fn clip(text: &mut String) {
+    // At most one char per byte, so short lines need no scan.
+    if text.len() <= MAX_LOG_LINE_CHARS {
+        return;
+    }
+    if let Some((cut, _)) = text.char_indices().nth(MAX_LOG_LINE_CHARS) {
+        text.truncate(cut);
+        text.push('…');
+        text.shrink_to_fit();
+    }
+}
+
 /// Overall run status shown in the header chip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -207,6 +220,8 @@ impl BuildState {
     /// Applies one classified output line.
     pub fn apply_line(&mut self, line: Line) {
         match line {
+            // Hot path: move the text instead of cloning it.
+            Line::Event(Event::Log { text, role }) => self.push_log(role, text),
             Line::Event(event) => self.apply(&event),
             Line::Unknown(_) => {}
             Line::Malformed(text) | Line::Text(text) => self.push_log(Role::Muted, text),
@@ -346,7 +361,9 @@ impl BuildState {
             }
             Event::Fatal { message } => {
                 self.push_log(Role::Danger, format!("fatal: {message}"));
-                self.fatal = Some(message.clone());
+                let mut message = message.clone();
+                clip(&mut message);
+                self.fatal = Some(message);
                 self.status = Status::Failed;
             }
         }
@@ -371,10 +388,7 @@ impl BuildState {
             self.log.pop_front();
         }
         let mut text: String = text.into();
-        if let Some((cut, _)) = text.char_indices().nth(MAX_LOG_LINE_CHARS) {
-            text.truncate(cut);
-            text.push('…');
-        }
+        clip(&mut text);
         self.log.push_back((role, text));
         self.log_rev += 1;
     }
@@ -739,6 +753,14 @@ mod tests {
         st.push_log(Role::Text, "é".repeat(MAX_LOG_LINE_CHARS * 3));
         let (_, text) = st.log_tail(1).next().expect("one line");
         assert_eq!(text.chars().count(), MAX_LOG_LINE_CHARS + 1);
+        // The cut-off part must not stay allocated.
+        assert!(text.capacity() < MAX_LOG_LINE_CHARS * 4);
+
+        st.apply(&Event::Fatal {
+            message: "x".repeat(MAX_LOG_LINE_CHARS * 3),
+        });
+        let fatal = st.fatal().expect("fatal").chars().count();
+        assert_eq!(fatal, MAX_LOG_LINE_CHARS + 1);
 
         st.apply(&Event::Discovered {
             count: u64::MAX,
