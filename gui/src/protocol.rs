@@ -227,6 +227,24 @@ fn n(v: &Value, key: &str) -> u64 {
     }
 }
 
+/// Reads `exit_code`. Unsigned 32-bit codes (Windows NTSTATUS values) wrap
+/// like `ExitStatus::code()`; anything larger must not look like success.
+fn exit_code(v: &Value) -> i32 {
+    let Some(raw) = v.get("exit_code") else {
+        return 0;
+    };
+    if let Some(code) = raw.as_i64() {
+        return i32::try_from(code)
+            .or_else(|_| u32::try_from(code).map(|c| c as i32))
+            .unwrap_or(-1);
+    }
+    // A JSON integer above i64::MAX: still not success.
+    if raw.as_u64().is_some() {
+        return -1;
+    }
+    0
+}
+
 fn list(v: &Value, key: &str) -> Vec<String> {
     v.get(key)
         .and_then(Value::as_array)
@@ -319,11 +337,7 @@ pub fn parse_line(raw: &str) -> Line {
         "summary" => Event::Summary {
             success: b(v, "success"),
             cancelled: b(v, "cancelled"),
-            exit_code: v
-                .get("exit_code")
-                .and_then(Value::as_i64)
-                .and_then(|c| i32::try_from(c).ok())
-                .unwrap_or(0),
+            exit_code: exit_code(v),
             built_dir: s(v, "built_dir"),
             log_file: s(v, "log_file"),
             passed: n(v, "passed"),
@@ -495,6 +509,22 @@ mod tests {
         assert_eq!(secs("1e300"), MAX_SECONDS);
         assert_eq!(secs("\"soon\""), 0.0);
         assert_eq!(secs("1.5"), 1.5);
+    }
+
+    #[test]
+    fn large_exit_codes_are_not_success() {
+        let code = |raw: &str| {
+            let json = format!(r#"{{"event":"summary","exit_code":{raw}}}"#);
+            match ev(&json) {
+                Event::Summary { exit_code, .. } => exit_code,
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        assert_eq!(code("3221225786"), 0xC000_013A_u32 as i32);
+        assert_eq!(code("99999999999"), -1);
+        assert_eq!(code("18446744073709551615"), -1);
+        assert_eq!(code("-1"), -1);
+        assert_eq!(code("2"), 2);
     }
 
     #[test]
